@@ -15,6 +15,12 @@ use hmac::Mac;
 use rand::rngs::OsRng;
 use rand::RngCore;
 
+/// The plaintext bytes in one STREAM chunk of an age payload.
+const CHUNK_SIZE: usize = 64 * 1024;
+
+/// The bytes ChaCha20-Poly1305 adds to each chunk.
+const TAG_SIZE: usize = 16;
+
 /// Encrypt plaintext using a known FileKey + recipient.
 ///
 /// Produces a standard age v1 binary format file that can be decrypted
@@ -99,27 +105,35 @@ pub fn encrypt_with_file_key(
     // 6. Derive payload key: HKDF-SHA256(salt=nonce, info="payload", ikm=file_key)
     let payload_key = age_core::primitives::hkdf(&nonce, b"payload", file_key);
 
-    // 7. STREAM encryption — single final chunk
-    // age uses a custom STREAM construction:
-    // - ChaCha20-Poly1305 with a 12-byte nonce
-    // - Nonce = 11 bytes counter (big-endian) + 1 byte flag
-    // - For a single final chunk: counter=0, flag=0x01 (final)
-    let mut stream_nonce = [0u8; 12];
-    stream_nonce[11] = 0x01; // last_chunk flag
-
+    // 7. STREAM encryption, in age's 64 KiB chunks.
+    // Each chunk is sealed with ChaCha20-Poly1305 under a 12-byte nonce:
+    // an 11-byte big-endian chunk counter, then one byte that is 1 on the
+    // last chunk and 0 on the others. An empty plaintext is one empty last
+    // chunk. A plaintext that is a whole number of chunks ends with a full
+    // chunk marked last, with no empty chunk after it. age's reader refuses
+    // a chunk longer than this, so a longer one must never be written.
     let cipher = ChaCha20Poly1305::new_from_slice(&payload_key)
         .map_err(|e| EncryptWithFileKeyError::Crypto(e.to_string()))?;
 
-    let mut ciphertext = plaintext.to_vec();
-    cipher
-        .encrypt_in_place(
-            chacha20poly1305::Nonce::from_slice(&stream_nonce),
-            &[],
-            &mut ciphertext,
-        )
-        .map_err(|e| EncryptWithFileKeyError::Crypto(e.to_string()))?;
+    let chunk_count = plaintext.len().div_ceil(CHUNK_SIZE).max(1);
+    output.reserve(plaintext.len() + chunk_count * TAG_SIZE);
+    for index in 0..chunk_count {
+        let start = index * CHUNK_SIZE;
+        let end = plaintext.len().min(start + CHUNK_SIZE);
+        let mut stream_nonce = [0u8; 12];
+        stream_nonce[3..11].copy_from_slice(&(index as u64).to_be_bytes());
+        stream_nonce[11] = u8::from(index + 1 == chunk_count);
 
-    output.extend_from_slice(&ciphertext);
+        let mut chunk = plaintext[start..end].to_vec();
+        cipher
+            .encrypt_in_place(
+                chacha20poly1305::Nonce::from_slice(&stream_nonce),
+                &[],
+                &mut chunk,
+            )
+            .map_err(|e| EncryptWithFileKeyError::Crypto(e.to_string()))?;
+        output.extend_from_slice(&chunk);
+    }
 
     Ok(output)
 }
@@ -216,6 +230,46 @@ mod tests {
         let identity = Argon2idIdentity::new(passphrase);
         let result = age::decrypt(&identity, &ciphertext).unwrap();
         assert_eq!(result, b"test data");
+    }
+
+    /// A payload of any length opens with age's own reader: below, at and
+    /// above one chunk, at exactly two chunks, and well past that.
+    #[test]
+    fn test_payloads_around_the_chunk_size_decrypt() {
+        let passphrase = b"test";
+        let recipient = Argon2idRecipient::new(passphrase, fast_params());
+        let identity = Argon2idIdentity::new(passphrase);
+        let file_key = [7u8; 16];
+
+        for len in [0, 1, 65_535, 65_536, 65_537, 131_072, 131_073, 200_000] {
+            let plaintext: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let ciphertext = encrypt_with_file_key(&file_key, &recipient, &plaintext).unwrap();
+            let decrypted = age::decrypt(&identity, &ciphertext)
+                .unwrap_or_else(|e| panic!("{len} bytes did not decrypt: {e}"));
+            assert_eq!(decrypted, plaintext, "{len} bytes");
+        }
+    }
+
+    /// The payload is the 16-byte nonce, then the plaintext, then one tag
+    /// for each chunk.
+    #[test]
+    fn test_payload_carries_one_tag_per_chunk() {
+        let recipient = Argon2idRecipient::new(b"test", fast_params());
+        let file_key = [7u8; 16];
+        let header_len = encrypt_with_file_key(&file_key, &recipient, b"")
+            .unwrap()
+            .len()
+            - 16
+            - TAG_SIZE;
+
+        for (len, chunks) in [(0, 1), (65_536, 1), (65_537, 2), (131_072, 2), (131_073, 3)] {
+            let ciphertext = encrypt_with_file_key(&file_key, &recipient, &vec![0u8; len]).unwrap();
+            assert_eq!(
+                ciphertext.len(),
+                header_len + 16 + len + chunks * TAG_SIZE,
+                "{len} bytes"
+            );
+        }
     }
 
     #[test]
