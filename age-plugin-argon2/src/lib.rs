@@ -68,6 +68,26 @@
 //! assert_eq!(recovered.expose_secret(), &[0u8; 16]);
 //! ```
 //!
+//! # Fresh material
+//!
+//! [`CachedMaterial::derive`] makes material for a new salt and file key in
+//! one Argon2id run, to re-key a file without a full-KDF seal and unwrap:
+//!
+//! ```rust
+//! use age_plugin_argon2::{encrypt_with_file_key, Argon2idIdentity, CachedMaterial, CachedRecipient, Argon2Params};
+//!
+//! let passphrase = b"hunter2";
+//! let params = Argon2Params::new(256, 1, 1).unwrap();
+//!
+//! let material = CachedMaterial::derive(passphrase, params).unwrap();
+//! let file = encrypt_with_file_key(&material.file_key, &CachedRecipient::new(&material), b"data")
+//!     .unwrap();
+//!
+//! // The passphrase opens it, as it opens a file sealed with `Argon2idRecipient`.
+//! let opened = age::decrypt(&Argon2idIdentity::new(passphrase), &file).unwrap();
+//! assert_eq!(opened, b"data");
+//! ```
+//!
 //! # Security model
 //!
 //! Two operational modes with different security/performance trade-offs:

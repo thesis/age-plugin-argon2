@@ -69,6 +69,12 @@ impl age::Recipient for Argon2idRecipient {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Argon2id runs on this thread, for tests that count them.
+    pub(crate) static ARGON2_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Derive a 32-byte wrapping key from a passphrase and salt using Argon2id.
 ///
 /// Returns `Err` if the Argon2 parameters are invalid or hashing fails.
@@ -83,6 +89,9 @@ pub(crate) fn derive_wrapping_key(
         )?;
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
+
+    #[cfg(test)]
+    ARGON2_RUNS.with(|runs| runs.set(runs.get() + 1));
 
     let mut key = [0u8; 32];
     argon2

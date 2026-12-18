@@ -4,11 +4,14 @@ use age::{DecryptError, EncryptError};
 use age_core::format::{FileKey, Stanza};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::params::Argon2Params;
+use crate::recipient::derive_wrapping_key;
 
 const STANZA_TAG: &str = "thesis.co/argon2";
 
@@ -27,6 +30,52 @@ pub struct CachedMaterial {
     /// The Argon2id parameters used
     #[zeroize(skip)]
     pub params: Argon2Params,
+}
+
+impl CachedMaterial {
+    /// Derives fresh key material from `passphrase` in one Argon2id run: a
+    /// random 16-byte salt and file key, and the wrapping key Argon2id
+    /// derives from the passphrase, that salt and `params`.
+    ///
+    /// The result is what [`Argon2idIdentity`](crate::Argon2idIdentity)
+    /// captures when it opens a file sealed to it: seal a file with
+    /// [`CachedRecipient`] and that file key, and the passphrase opens it
+    /// with every identity in this crate. Use it to re-key a file under a
+    /// new salt without the two runs that sealing with
+    /// [`Argon2idRecipient`](crate::Argon2idRecipient) and unwrapping again
+    /// would take.
+    ///
+    /// Unlike an unwrap, this does not check the passphrase against
+    /// anything: it derives material for whatever passphrase it is given.
+    ///
+    /// Returns `Err` if Argon2id fails, which valid [`Argon2Params`] should
+    /// not cause.
+    pub fn derive(passphrase: &[u8], params: Argon2Params) -> Result<Self, EncryptError> {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let mut file_key = [0u8; 16];
+        OsRng.fill_bytes(&mut file_key);
+        let material = Self::derive_with(passphrase, params, salt, file_key);
+        file_key.zeroize();
+        material
+    }
+
+    /// [`Self::derive`] with the salt and file key given, for known-answer
+    /// tests.
+    pub(crate) fn derive_with(
+        passphrase: &[u8],
+        params: Argon2Params,
+        salt: [u8; 16],
+        file_key: [u8; 16],
+    ) -> Result<Self, EncryptError> {
+        let wrapping_key = derive_wrapping_key(passphrase, &salt, &params)?;
+        Ok(Self {
+            file_key,
+            wrapping_key,
+            salt,
+            params,
+        })
+    }
 }
 
 /// Zero-KDF identity for session reads.
@@ -216,6 +265,111 @@ mod tests {
         // Valid material but with p_cost=0 should fail deserialization
         let json = r#"{"file_key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"wrapping_key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"salt":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"params":{"m_cost":256,"t_cost":1,"p_cost":0}}"#;
         assert!(serde_json::from_str::<CachedMaterial>(json).is_err());
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A file sealed to derived material opens with the passphrase, and the
+    /// identity captures that same material.
+    #[test]
+    fn test_derived_material_opens_with_the_passphrase() {
+        let passphrase = b"test-password";
+        let material = CachedMaterial::derive(passphrase, fast_params()).unwrap();
+
+        let file_key = FileKey::new(Box::new(material.file_key));
+        let (stanzas, _) = CachedRecipient::new(&material)
+            .wrap_file_key(&file_key)
+            .unwrap();
+        let identity = Argon2idIdentity::new(passphrase);
+        let opened = identity.unwrap_stanza(&stanzas[0]).unwrap().unwrap();
+        assert_eq!(opened.expose_secret(), &material.file_key);
+
+        let captured = identity.captured_material().unwrap();
+        assert_eq!(captured.file_key, material.file_key);
+        assert_eq!(captured.wrapping_key, material.wrapping_key);
+        assert_eq!(captured.salt, material.salt);
+        assert_eq!(captured.params, material.params);
+
+        // Another passphrase opens nothing.
+        let other = Argon2idIdentity::new(b"other-password");
+        assert!(matches!(
+            other.unwrap_stanza(&stanzas[0]),
+            Some(Err(DecryptError::KeyDecryptionFailed))
+        ));
+    }
+
+    /// A whole age file, payload included, opens through `age::decrypt`.
+    #[test]
+    fn test_derived_material_seals_a_file_age_opens() {
+        let passphrase = b"test-password";
+        let material = CachedMaterial::derive(passphrase, fast_params()).unwrap();
+        let plaintext = b"sealed to derived material";
+        let file = crate::encrypt_with_file_key(
+            &material.file_key,
+            &CachedRecipient::new(&material),
+            plaintext,
+        )
+        .unwrap();
+        let opened = age::decrypt(&Argon2idIdentity::new(passphrase), &file).unwrap();
+        assert_eq!(opened, plaintext);
+    }
+
+    /// Each call draws its own salt and file key.
+    #[test]
+    fn test_derive_draws_a_new_salt_and_file_key() {
+        let a = CachedMaterial::derive(b"test-password", fast_params()).unwrap();
+        let b = CachedMaterial::derive(b"test-password", fast_params()).unwrap();
+        assert_ne!(a.salt, b.salt);
+        assert_ne!(a.file_key, b.file_key);
+        assert_ne!(a.wrapping_key, b.wrapping_key);
+    }
+
+    /// One Argon2id run, where sealing with `Argon2idRecipient` and
+    /// unwrapping to capture the material takes two.
+    #[test]
+    fn test_derive_runs_argon2id_once() {
+        use crate::recipient::ARGON2_RUNS;
+        ARGON2_RUNS.with(|runs| runs.set(0));
+        CachedMaterial::derive(b"test-password", fast_params()).unwrap();
+        assert_eq!(ARGON2_RUNS.with(|runs| runs.get()), 1);
+
+        ARGON2_RUNS.with(|runs| runs.set(0));
+        let (stanzas, _) = Argon2idRecipient::new(b"test-password", fast_params())
+            .wrap_file_key(&FileKey::new(Box::new([0u8; 16])))
+            .unwrap();
+        let identity = Argon2idIdentity::new(b"test-password");
+        identity.unwrap_stanza(&stanzas[0]).unwrap().unwrap();
+        assert_eq!(ARGON2_RUNS.with(|runs| runs.get()), 2);
+    }
+
+    /// Known answer: Argon2id v0x13 of "test-vector-password" under the
+    /// salt 0x5a * 16 at m = 8 KiB, t = 1, p = 1, and the stanza it seals
+    /// the file key 0x6b * 16 in. The bytes are kin's `metadata-file.json`
+    /// vector (`test-parameters`), which kin's checker recomputes with an
+    /// Argon2id of its own.
+    #[test]
+    fn test_derive_known_answer() {
+        let material = CachedMaterial::derive_with(
+            b"test-vector-password",
+            Argon2Params::new(8, 1, 1).unwrap(),
+            [0x5a; 16],
+            [0x6b; 16],
+        )
+        .unwrap();
+        assert_eq!(
+            hex(&material.wrapping_key),
+            "af86d2e3ac1f72c65e162231de24d3469becedb8c4eafaf19973a1a696eb1a3f"
+        );
+        let (stanzas, _) = CachedRecipient::new(&material)
+            .wrap_file_key(&FileKey::new(Box::new(material.file_key)))
+            .unwrap();
+        assert_eq!(stanzas[0].args, ["WlpaWlpaWlpaWlpaWlpaWg", "8", "1", "1"]);
+        assert_eq!(
+            hex(&stanzas[0].body),
+            "dd1b243056beb659112b3cf5759252e7681abde63c4e74d67b68d31e0346cc8b"
+        );
     }
 
     #[test]

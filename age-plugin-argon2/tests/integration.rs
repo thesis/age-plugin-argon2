@@ -101,3 +101,24 @@ fn encoding_roundtrip_identity_and_recipient() {
     let decoded_params = Argon2Params::new(m_cost, t_cost, p_cost).unwrap();
     assert_eq!(decoded_params, params);
 }
+
+#[test]
+fn derived_material_seals_a_file_the_passphrase_opens() {
+    use age_plugin_argon2::{encrypt_with_file_key, CachedMaterial, CachedRecipient};
+
+    let passphrase = b"correct horse battery staple";
+    let params = Argon2Params::new(256, 1, 1).unwrap();
+    let material = CachedMaterial::derive(passphrase, params).unwrap();
+    let file = encrypt_with_file_key(
+        &material.file_key,
+        &CachedRecipient::new(&material),
+        b"re-keyed",
+    )
+    .unwrap();
+
+    let identity = Argon2idIdentity::new(passphrase);
+    assert_eq!(age::decrypt(&identity, &file).unwrap(), b"re-keyed");
+    let captured = identity.captured_material().unwrap();
+    assert_eq!(captured.wrapping_key, material.wrapping_key);
+    assert_eq!(captured.salt, material.salt);
+}
