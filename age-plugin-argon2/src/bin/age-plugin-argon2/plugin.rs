@@ -77,7 +77,8 @@ impl RecipientPluginV1 for RecipientPlugin {
                 }]));
             }
         };
-        let passphrase_bytes = passphrase.expose_secret().as_bytes().to_vec();
+        let passphrase_bytes =
+            zeroize::Zeroizing::new(passphrase.expose_secret().as_bytes().to_vec());
 
         let all_params: Vec<Argon2Params> = self
             .recipients
@@ -161,7 +162,8 @@ impl IdentityPluginV1 for IdentityPlugin {
                 return Err(io::Error::other(e.to_string()));
             }
         };
-        let passphrase_bytes = passphrase.expose_secret().as_bytes().to_vec();
+        let passphrase_bytes =
+            zeroize::Zeroizing::new(passphrase.expose_secret().as_bytes().to_vec());
 
         for file_index in matching {
             let stanzas = &files[file_index];
