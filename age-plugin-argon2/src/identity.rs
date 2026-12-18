@@ -5,7 +5,7 @@ use age_core::format::{FileKey, Stanza, FILE_KEY_BYTES};
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine;
 use secrecy::ExposeSecret;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cached::CachedMaterial;
 use crate::params::Argon2Params;
@@ -18,7 +18,8 @@ const STANZA_TAG: &str = "thesis.co/argon2";
 /// Used during `kin unlock` to validate the passphrase and derive key material.
 /// After successful decryption, captured material can be retrieved for session caching.
 pub struct Argon2idIdentity {
-    passphrase: Vec<u8>,
+    /// Wiped when the identity drops.
+    passphrase: Zeroizing<Vec<u8>>,
     captured: RefCell<Option<CachedMaterial>>,
 }
 
@@ -26,7 +27,7 @@ impl Argon2idIdentity {
     /// Create a new identity from a passphrase.
     pub fn new(passphrase: &[u8]) -> Self {
         Self {
-            passphrase: passphrase.to_vec(),
+            passphrase: Zeroizing::new(passphrase.to_vec()),
             captured: RefCell::new(None),
         }
     }
@@ -172,6 +173,16 @@ mod tests {
         };
 
         assert!(identity.unwrap_stanza(&stanza).is_none());
+    }
+
+    /// The passphrase copy is in a buffer that wipes itself on drop. Reading
+    /// it after the drop would read freed memory, so this checks the type.
+    #[test]
+    fn test_passphrase_copy_wipes_on_drop() {
+        fn wipes_on_drop(_: &Zeroizing<Vec<u8>>) {}
+        let identity = Argon2idIdentity::new(b"test-password");
+        wipes_on_drop(&identity.passphrase);
+        assert_eq!(identity.passphrase.as_slice(), b"test-password");
     }
 
     #[test]

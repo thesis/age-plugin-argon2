@@ -9,6 +9,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use secrecy::ExposeSecret;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::params::Argon2Params;
 
@@ -20,7 +21,8 @@ const STANZA_TAG: &str = "thesis.co/argon2";
 /// Generates a random salt, derives a wrapping key via Argon2id,
 /// and wraps the FileKey using ChaCha20-Poly1305 (via age's AEAD primitives).
 pub struct Argon2idRecipient {
-    passphrase: Vec<u8>,
+    /// Wiped when the recipient drops.
+    passphrase: Zeroizing<Vec<u8>>,
     params: Argon2Params,
 }
 
@@ -28,7 +30,7 @@ impl Argon2idRecipient {
     /// Create a new recipient from a passphrase and Argon2id parameters.
     pub fn new(passphrase: &[u8], params: Argon2Params) -> Self {
         Self {
-            passphrase: passphrase.to_vec(),
+            passphrase: Zeroizing::new(passphrase.to_vec()),
             params,
         }
     }
@@ -69,6 +71,12 @@ impl age::Recipient for Argon2idRecipient {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Argon2id runs on this thread, for tests that count them.
+    pub(crate) static ARGON2_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Derive a 32-byte wrapping key from a passphrase and salt using Argon2id.
 ///
 /// Returns `Err` if the Argon2 parameters are invalid or hashing fails.
@@ -83,6 +91,9 @@ pub(crate) fn derive_wrapping_key(
         )?;
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
+
+    #[cfg(test)]
+    ARGON2_RUNS.with(|runs| runs.set(runs.get() + 1));
 
     let mut key = [0u8; 32];
     argon2
@@ -108,6 +119,16 @@ mod tests {
         let key1 = derive_wrapping_key(passphrase, &salt, &params).unwrap();
         let key2 = derive_wrapping_key(passphrase, &salt, &params).unwrap();
         assert_eq!(key1, key2);
+    }
+
+    /// The passphrase copy is in a buffer that wipes itself on drop. Reading
+    /// it after the drop would read freed memory, so this checks the type.
+    #[test]
+    fn test_passphrase_copy_wipes_on_drop() {
+        fn wipes_on_drop(_: &Zeroizing<Vec<u8>>) {}
+        let recipient = Argon2idRecipient::new(b"test", Argon2Params::new(256, 1, 1).unwrap());
+        wipes_on_drop(&recipient.passphrase);
+        assert_eq!(recipient.passphrase.as_slice(), b"test");
     }
 
     #[test]
