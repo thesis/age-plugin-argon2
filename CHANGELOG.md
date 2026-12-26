@@ -15,6 +15,8 @@
 - `Argon2idIdentity`, `Argon2idRecipient` and the plugin binary hold their
   copies of the passphrase in buffers that are wiped on drop. No public type
   changes.
+- The memory Argon2id works in, the wrapping key, and the keys derived for the
+  header and the payload are wiped after use.
 
 ### Fixed
 

@@ -104,12 +104,9 @@ impl age::Identity for Argon2idIdentity {
         });
 
         // 7. Capture material for session caching
-        let mut file_key_bytes = [0u8; 16];
-        file_key_bytes.copy_from_slice(file_key.expose_secret());
-
         *self.captured.borrow_mut() = Some(CachedMaterial {
-            file_key: file_key_bytes,
-            wrapping_key,
+            file_key: *file_key.expose_secret(),
+            wrapping_key: *wrapping_key,
             salt,
             params,
         });

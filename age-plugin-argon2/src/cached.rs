@@ -71,7 +71,7 @@ impl CachedMaterial {
         let wrapping_key = derive_wrapping_key(passphrase, &salt, &params)?;
         Ok(Self {
             file_key,
-            wrapping_key,
+            wrapping_key: *wrapping_key,
             salt,
             params,
         })

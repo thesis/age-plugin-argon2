@@ -14,6 +14,7 @@ use chacha20poly1305::ChaCha20Poly1305;
 use hmac::Mac;
 use rand::rngs::OsRng;
 use rand::RngCore;
+use zeroize::Zeroizing;
 
 /// The plaintext bytes in one STREAM chunk of an age payload.
 const CHUNK_SIZE: usize = 64 * 1024;
@@ -80,9 +81,9 @@ pub fn encrypt_with_file_key(
 
     // 3. Compute header MAC
     // MAC key = HKDF-SHA256(ikm=file_key, salt="", info="header")
-    let mac_key = age_core::primitives::hkdf(&[], b"header", file_key);
+    let mac_key = Zeroizing::new(age_core::primitives::hkdf(&[], b"header", file_key));
 
-    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&mac_key)
+    let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&*mac_key)
         .map_err(|_| EncryptWithFileKeyError::Crypto("invalid MAC key length".to_string()))?;
     mac.update(&header);
 
@@ -103,7 +104,7 @@ pub fn encrypt_with_file_key(
     output.extend_from_slice(&nonce);
 
     // 6. Derive payload key: HKDF-SHA256(salt=nonce, info="payload", ikm=file_key)
-    let payload_key = age_core::primitives::hkdf(&nonce, b"payload", file_key);
+    let payload_key = Zeroizing::new(age_core::primitives::hkdf(&nonce, b"payload", file_key));
 
     // 7. STREAM encryption, in age's 64 KiB chunks.
     // Each chunk is sealed with ChaCha20-Poly1305 under a 12-byte nonce:
@@ -112,7 +113,7 @@ pub fn encrypt_with_file_key(
     // chunk. A plaintext that is a whole number of chunks ends with a full
     // chunk marked last, with no empty chunk after it. age's reader refuses
     // a chunk longer than this, so a longer one must never be written.
-    let cipher = ChaCha20Poly1305::new_from_slice(&payload_key)
+    let cipher = ChaCha20Poly1305::new_from_slice(&*payload_key)
         .map_err(|e| EncryptWithFileKeyError::Crypto(e.to_string()))?;
 
     let chunk_count = plaintext.len().div_ceil(CHUNK_SIZE).max(1);
