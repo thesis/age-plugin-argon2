@@ -80,24 +80,28 @@ thread_local! {
 /// Derive a 32-byte wrapping key from a passphrase and salt using Argon2id.
 ///
 /// Returns `Err` if the Argon2 parameters are invalid or hashing fails.
+///
+/// Argon2's working memory is wiped before it is freed: the key can be
+/// computed from what the last pass leaves there.
 pub(crate) fn derive_wrapping_key(
     passphrase: &[u8],
     salt: &[u8],
     params: &Argon2Params,
-) -> Result<[u8; 32], age::EncryptError> {
+) -> Result<Zeroizing<[u8; 32]>, age::EncryptError> {
     let argon2_params =
         argon2::Params::new(params.m_cost(), params.t_cost(), params.p_cost(), Some(32)).map_err(
             |e| age::EncryptError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
         )?;
+    let mut memory = Zeroizing::new(vec![argon2::Block::default(); argon2_params.block_count()]);
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
 
     #[cfg(test)]
     ARGON2_RUNS.with(|runs| runs.set(runs.get() + 1));
 
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase, salt, &mut key)
+        .hash_password_into_with_memory(passphrase, salt, key.as_mut_slice(), memory.as_mut_slice())
         .map_err(|e| {
             age::EncryptError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e))
         })?;
